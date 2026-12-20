@@ -4,8 +4,12 @@ Every agent in a run is started twice, at the same moment, in two arms (see ``ag
 without Cellaflow, where an agent keeps its progress in memory, and with Cellaflow, where each
 agent is a real Python SDK client in its own OS process, talking to a real engine.
 
-Killing an agent sends SIGKILL to its process on the Cellaflow side and stops it at the same
-moment on the other. Both are restarted two seconds later. The Cellaflow agent gets back, from
+Killing an agent requests a stop in both arms at the same moment: the thread that supervises the
+Cellaflow process SIGKILLs it, and the other agent stops at its next check. Both acknowledge
+cooperatively, so they do not stop at literally the same instant. Both are restarted two seconds
+later, while the run is live. The TTL only prevents fresh admission (launches, kills, restarts).
+A run is retired a minute after it expires; retirement requests every attempt to stop, and its
+files are removed once every thread working for it has exited. The Cellaflow agent gets back, from
 the engine, every result it had already produced; the other starts again from step 1.
 
 The counters the page shows are read from the shop's and the outbox's files, never from what
@@ -43,6 +47,11 @@ MAX_ACTIVE_RUNS = int(os.environ.get("DEMO_MAX_ACTIVE_RUNS", "6"))
 #: a positive number to re-impose a cap without a deploy.
 MAX_KILLS_PER_RUN = int(os.environ.get("DEMO_MAX_KILLS_PER_RUN", "0"))
 RUN_TTL_SECONDS = int(os.environ.get("DEMO_RUN_TTL_SECONDS", "180"))
+#: A run is kept this long past its TTL so a page polling it sees the final state. Then it is
+#: retired, and its files are removed once every thread working for it has exited.
+RETENTION_GRACE_SECONDS = 60
+#: How often a supervisor looks at its agent's process, and at its stop request, while waiting.
+POLL_SECONDS = 0.1
 RUNS_PER_IP_PER_MINUTE = int(os.environ.get("DEMO_RUNS_PER_IP_PER_MINUTE", "6"))
 RESTART_DELAY_SECONDS = float(os.environ.get("DEMO_RESTART_DELAY_SECONDS", "2"))
 #: An agent process still running after this long is stopped, so nothing outlives its run.
@@ -92,8 +101,13 @@ class Agent:
     killed_ms: Optional[int] = None
     finished_ms: Optional[int] = None
     kill_requested: bool = False
+    #: Informational only. Nothing signals this pid: the supervisor owns the Process.
     pid: Optional[int] = None
-    stop: Optional[threading.Event] = None
+    #: Set, under the run's lock, to stop the current attempt (a kill or a retirement). A new
+    #: Event is made for every attempt, before that attempt's state becomes "running".
+    stop: threading.Event = field(default_factory=threading.Event)
+    #: The thread that runs this agent. Set, and started, under the run's lock.
+    supervisor: Optional[threading.Thread] = None
 
     def snapshot(self) -> dict:
         return {
@@ -122,6 +136,11 @@ class Run:
     #: Per step, when the lease of a killed holder lapses at the latest. Cleared once anyone
     #: completes the step.
     lease_lapses: Dict[str, int] = field(default_factory=dict)
+    #: Set under ``lock`` when the run is being retired: nothing new may start, and every
+    #: attempt has been told to stop. Never cleared. A retiring run is invisible to the API.
+    retiring: bool = False
+    #: Set together with ``retiring``; wakes a supervisor waiting out its restart delay.
+    retire_event: threading.Event = field(default_factory=threading.Event)
 
     @property
     def dir(self) -> Path:
@@ -145,11 +164,21 @@ class Run:
     def expired(self) -> bool:
         return now_ms() - self.created_ms > RUN_TTL_SECONDS * 1000
 
+    def reap_due(self) -> bool:
+        return now_ms() - self.created_ms > (RUN_TTL_SECONDS + RETENTION_GRACE_SECONDS) * 1000
+
+    def launchable(self) -> bool:
+        """Whether a fresh attempt may start. Call with ``lock`` held."""
+        return not self.retiring and not self.expired()
+
     def agent(self, arm: str, number: int) -> Agent:
         return self.agents[arm][number - 1]
 
     def snapshot(self) -> dict:
         with self.lock:
+            if self.retiring:
+                # Checked before any file is read: files are removed only after retirement.
+                raise no_such_run()
             arms = {
                 arm: {
                     "orders": agents.read_records(self.path("orders", arm)),
@@ -176,11 +205,24 @@ RUNS: dict[str, Run] = {}
 RUNS_LOCK = threading.Lock()
 
 
+def no_such_run() -> HTTPException:
+    return HTTPException(404, "No such run. Runs expire after three minutes; start a new one.")
+
+
+def run_ended() -> HTTPException:
+    return HTTPException(410, "This run has ended. Start a new one.")
+
+
 def find_run(run_id: str) -> Run:
     with RUNS_LOCK:
         run = RUNS.get(run_id)
+    # The locks are never nested: the global one is released before the run's is taken.
     if run is None:
-        raise HTTPException(404, "No such run. Runs expire after three minutes; start a new one.")
+        raise no_such_run()
+    with run.lock:
+        retiring = run.retiring
+    if retiring:
+        raise no_such_run()
     return run
 
 
@@ -194,6 +236,8 @@ def apply_event(run_id: str, arm: str, number: int, attempt: int, kind: str, fie
     if run is None:
         return
     with run.lock:
+        if run.retiring:
+            return
         agent = run.agent(arm, number)
         if attempt != agent.attempt or agent.state != "running":
             return
@@ -233,35 +277,23 @@ threading.Thread(target=drain_events, name="events", daemon=True).start()
 # --- Running, killing and restarting agents -------------------------------------------------
 
 
-def run_attempt(run: Run, arm: str, number: int, attempt: int) -> str:
-    """Runs one attempt of one agent. Returns finished, killed or error."""
-    agent = run.agent(arm, number)
-    if arm == CELLAFLOW:
-        process = CTX.Process(
-            target=agents.run_cellaflow_agent,
-            args=(number, attempt, run.session_id(number, attempt), run.coordination_id,
-                  run.path("orders", arm), run.path("emails", arm), ENGINE_TARGET, EVENTS, run.id),
-            daemon=True,
-        )
-        process.start()
-        agent.pid = process.pid
-        process.join(AGENT_DEADLINE_SECONDS)
-        if process.is_alive():
-            process.kill()
-            process.join()
-            return "error"
-        if agent.kill_requested:
-            return "killed"
-        return "finished" if process.exitcode == 0 else "error"
+def run_attempt(run: Run, agent: Agent, attempt: int, stop: threading.Event) -> str:
+    """Runs one attempt of one agent, on the calling (supervisor) thread.
 
-    stop = threading.Event()
-    agent.stop = stop
+    Returns finished, killed, error or expired (not started: the run ended first).
+    """
+    if agent.arm == CELLAFLOW:
+        return run_cellaflow_attempt(run, agent, attempt, stop)
 
     def report(kind: str, **fields: Any) -> None:
-        apply_event(run.id, arm, number, attempt, kind, fields)
+        apply_event(run.id, agent.arm, agent.number, attempt, kind, fields)
 
+    with run.lock:
+        if not run.launchable() or stop.is_set():
+            return "killed" if agent.kill_requested else "expired"
     try:
-        agents.run_naive_agent(number, run.path("orders", arm), run.path("emails", arm), report, stop)
+        agents.run_naive_agent(agent.number, run.path("orders", agent.arm),
+                               run.path("emails", agent.arm), report, stop)
         return "finished"
     except agents.Stopped:
         return "killed"
@@ -270,16 +302,114 @@ def run_attempt(run: Run, arm: str, number: int, attempt: int) -> str:
         return "error"
 
 
-def supervise(run: Run, arm: str, number: int) -> None:
-    """Runs an agent until it finishes, restarting it after every kill."""
-    agent = run.agent(arm, number)
+def run_cellaflow_attempt(run: Run, agent: Agent, attempt: int, stop: threading.Event) -> str:
+    """Starts, watches, kills and reaps one agent process. Only this thread touches it."""
+    with run.lock:
+        # Rechecked here, where the process is about to start: a kill or a retirement since
+        # the attempt was admitted must not leave a child running.
+        if not run.launchable() or stop.is_set():
+            return "killed" if agent.kill_requested else "expired"
+    try:
+        process = CTX.Process(
+            target=agents.run_cellaflow_agent,
+            args=(agent.number, attempt, run.session_id(agent.number, attempt),
+                  run.coordination_id, run.path("orders", agent.arm),
+                  run.path("emails", agent.arm), ENGINE_TARGET, EVENTS, run.id),
+            daemon=True,
+        )
+        process.start()
+    except Exception:
+        log.exception("could not start an agent process")
+        return "error"
+    with run.lock:
+        agent.pid = process.pid
+    deadline = time.monotonic() + AGENT_DEADLINE_SECONDS
+    reason: Optional[str] = None  # why this thread is killing the process, if it is
+    # A kill that arrived before the process existed is seen on the first pass. This thread
+    # does not return until the process has actually terminated, however long that takes: the
+    # reaper treats a live supervisor as a live child and leaves the run's files alone.
+    # Each poll decides on its own whether a stop or the deadline calls for a kill, whether or not
+    # the liveness check works. Only a definite "not alive" ends the loop; if the check raises,
+    # the child is still owned, so it is killed when due and the next poll tries again. A monitor
+    # failure during a normal run only retries; it never kills early.
     while True:
-        with run.lock:
-            agent.attempt += 1
-            agent.state = "running"
-            agent.kill_requested = False
-            attempt = agent.attempt
-        result = run_attempt(run, arm, number, attempt)
+        try:
+            if not process.is_alive():
+                break
+        except Exception:
+            log.warning("could not check an agent process; will retry", exc_info=True)
+        if reason is None:
+            if stop.is_set():
+                reason = "stop"
+            elif time.monotonic() >= deadline:
+                reason = "deadline"
+        if reason is not None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass  # already gone; the next liveness check confirms it
+            except Exception:
+                log.exception("could not kill an agent process; will retry")
+        try:
+            process.join(POLL_SECONDS)
+        except Exception:
+            log.warning("could not wait on an agent process; will retry", exc_info=True)
+            time.sleep(POLL_SECONDS)
+    exitcode = process.exitcode
+    try:
+        process.close()
+    except Exception:
+        pass
+    if exitcode == 0:
+        # It completed, even if a kill was in flight. A finished agent is not restarted.
+        return "finished"
+    if reason == "stop" and exitcode == -signal.SIGKILL:
+        return "killed"
+    return "error"
+
+
+def admit_attempt(run: Run, agent: Agent) -> Optional[tuple]:
+    """Admits a restart: returns (attempt, stop), or None when the run no longer allows one."""
+    with run.lock:
+        if not run.launchable():
+            return None
+        agent.attempt += 1
+        agent.stop = threading.Event()
+        agent.kill_requested = False
+        agent.pid = None
+        # A restart begins with nothing in memory. What the Cellaflow agent recovers
+        # comes back from the engine, step by step, as it reports in.
+        agent.steps = {s: "pending" for s in agents.STEPS}
+        agent.step_by = {}
+        agent.state = "running"
+        return agent.attempt, agent.stop
+
+
+def wait_restart_delay(run: Run) -> bool:
+    """Waits out the restart delay. Returns True if the run was retired meanwhile."""
+    return run.retire_event.wait(RESTART_DELAY_SECONDS)
+
+
+def supervise(run: Run, arm: str, number: int) -> None:
+    """Runs an agent until it finishes, restarting it after every kill while the run lives."""
+    agent = run.agent(arm, number)
+    first = True
+    while True:
+        if first:
+            # Attempt 1 was admitted, with its stop Event, when launch() made the agent.
+            with run.lock:
+                if not run.launchable():
+                    agent.state = "error"
+                    agent.finished_ms = now_ms()
+                    return
+                attempt, stop = agent.attempt, agent.stop
+            first = False
+        else:
+            admitted = admit_attempt(run, agent)
+            if admitted is None:
+                return
+            attempt, stop = admitted
+        result = run_attempt(run, agent, attempt, stop)
         with run.lock:
             agent.pid = None
             if result == "killed":
@@ -289,36 +419,50 @@ def supervise(run: Run, arm: str, number: int) -> None:
                 agent.finished_ms = now_ms()
         if result != "killed":
             return
-        time.sleep(RESTART_DELAY_SECONDS)
-        with run.lock:
-            agent.state = "restarting"
-            # A restart begins with nothing in memory. What the Cellaflow agent recovers
-            # comes back from the engine, step by step, as it reports in.
-            agent.steps = {s: "pending" for s in agents.STEPS}
-            agent.step_by = {}
+        if wait_restart_delay(run):
+            return
 
 
 def launch(run: Run, count: int) -> None:
     """Starts `count` new agents in both arms at the same moment."""
+    failed = False
     with run.lock:
-        # Checked under the run's lock, so two concurrent requests cannot both pass it.
+        # Everything below is decided under the run's lock, so two concurrent requests cannot
+        # both pass the cap, and a retirement cannot slip in between creating an agent and
+        # recording the thread that runs it.
+        if run.retiring:
+            raise no_such_run()
+        if run.expired():
+            raise run_ended()
         if len(run.agents[NAIVE]) + count > MAX_AGENTS_PER_RUN:
             raise HTTPException(400, f"A run holds at most {MAX_AGENTS_PER_RUN} agents.")
-        numbers = []
         for _ in range(count):
             number = len(run.agents[NAIVE]) + 1
-            numbers.append(number)
             for arm in ARMS:
-                run.agents[arm].append(Agent(number=number, arm=arm))
-    for number in numbers:
-        for arm in ARMS:
-            threading.Thread(target=supervise, args=(run, arm, number),
-                             name=f"{run.id}|{arm}|{number}", daemon=True).start()
+                # Attempt 1 is admitted here, with its own stop Event, already running.
+                agent = Agent(number=number, arm=arm, attempt=1)
+                thread = threading.Thread(target=supervise, args=(run, arm, number),
+                                          name=f"{run.id}|{arm}|{number}", daemon=True)
+                agent.supervisor = thread
+                run.agents[arm].append(agent)
+                try:
+                    thread.start()
+                except RuntimeError:
+                    log.exception("could not start a supervisor")
+                    agent.state = "error"
+                    agent.finished_ms = now_ms()
+                    failed = True
+    if failed:
+        raise HTTPException(503, "The demo is busy. Try again in a minute.")
 
 
 def kill(run: Run, number: int) -> None:
     """Kills agent `number` on both sides at the same moment."""
     with run.lock:
+        if run.retiring:
+            raise no_such_run()
+        if run.expired():
+            raise run_ended()
         if not 1 <= number <= len(run.agents[NAIVE]):
             raise HTTPException(404, "No such agent.")
         if MAX_KILLS_PER_RUN and run.kills >= MAX_KILLS_PER_RUN:
@@ -339,13 +483,8 @@ def kill(run: Run, number: int) -> None:
                 for step, state in agent.steps.items():
                     if state == "running":
                         run.lease_lapses[step] = killed_at + LEASE_TTL_MS
-                if agent.pid:
-                    try:
-                        os.kill(agent.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            elif agent.stop is not None:
-                agent.stop.set()
+            # Only a request: the thread that owns the attempt kills its process or stops.
+            agent.stop.set()
 
 
 # --- Limits and housekeeping -------------------------------------------------------------------
@@ -375,17 +514,71 @@ def admit_run(ip: str) -> None:
         recent.append(time.time())
 
 
+def retire_run(run: Run) -> list:
+    """Marks the run retiring and tells every attempt to stop. Returns its supervisor threads.
+
+    All under the run's lock, so no launch, kill or attempt admission can follow it, and no
+    supervisor can be missed. Nothing here waits on a thread or touches the filesystem.
+    """
+    with run.lock:
+        run.retiring = True
+        run.retire_event.set()
+        threads = []
+        for arm in ARMS:
+            for agent in run.agents[arm]:
+                agent.stop.set()
+                if agent.supervisor is not None:
+                    threads.append(agent.supervisor)
+        return threads
+
+
+def cleanup_run(run: Run) -> bool:
+    """One attempt to remove a run past its reap age. Returns True once it is gone.
+
+    No lock is held while files are removed. The record stays, to be tried again on the next
+    pass, while any supervisor is alive (its child may still be running) or removal fails.
+    """
+    threads = retire_run(run)
+    if any(t.is_alive() for t in threads):
+        return False
+    try:
+        shutil.rmtree(run.dir)
+    except FileNotFoundError:
+        # Only a success if the directory really is gone: rmtree can also raise this for a
+        # missing entry inside a directory that still exists.
+        if os.path.lexists(run.dir):
+            log.exception("could not remove the files of run %s; will retry", run.id)
+            return False
+    except OSError:
+        log.exception("could not remove the files of run %s; will retry", run.id)
+        return False
+    with RUNS_LOCK:
+        if RUNS.get(run.id) is run:
+            del RUNS[run.id]
+    return True
+
+
+def reap_once() -> None:
+    """One reaper pass: retires and removes the runs past their reap age."""
+    with RUNS_LOCK:
+        # A run already marked retiring is always retried, whatever the wall clock says now.
+        due = [run for run in RUNS.values() if run.retiring or run.reap_due()]
+        for ip in [ip for ip, q in RECENT_RUNS_BY_IP.items() if not q or q[-1] < time.time() - 60]:
+            del RECENT_RUNS_BY_IP[ip]
+    for run in due:
+        try:
+            cleanup_run(run)
+        except Exception:
+            log.exception("cleanup of run %s failed", run.id)
+
+
 def reap_expired_runs() -> None:
     while True:
         time.sleep(30)
-        with RUNS_LOCK:
-            for run_id in [rid for rid, run in RUNS.items() if run.expired()]:
-                # Keep a run a little past expiry so a page polling it sees the final state.
-                if now_ms() - RUNS[run_id].created_ms > (RUN_TTL_SECONDS + 60) * 1000:
-                    shutil.rmtree(RUNS[run_id].dir, ignore_errors=True)
-                    del RUNS[run_id]
-            for ip in [ip for ip, q in RECENT_RUNS_BY_IP.items() if not q or q[-1] < time.time() - 60]:
-                del RECENT_RUNS_BY_IP[ip]
+        try:
+            reap_once()
+        except Exception:
+            log.exception("reaper pass failed")
 
 
 threading.Thread(target=reap_expired_runs, name="reaper", daemon=True).start()
@@ -411,13 +604,35 @@ def healthz() -> dict:
     return {"ok": True}
 
 
+def new_run_id() -> str:
+    return uuid.uuid4().hex[:12] + secrets.token_hex(2)
+
+
+def create_run() -> Run:
+    """Makes a run and its directory. The directory is created exclusively, so an id that is
+    already in use, even by leftover files, is never shared."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    for _ in range(5):
+        run = Run(id=new_run_id())
+        # The id is checked, the directory made and the run registered in one step. A retired
+        # run's record can outlive its directory (and the reverse), so neither check alone
+        # is enough. Only a single mkdir happens under the lock: nothing is deleted there.
+        with RUNS_LOCK:
+            if run.id in RUNS:
+                continue
+            try:
+                run.dir.mkdir()
+            except FileExistsError:
+                continue
+            RUNS[run.id] = run
+        return run
+    raise HTTPException(503, "The demo is busy. Try again in a minute.")
+
+
 @app.post("/api/runs")
 def start_run(body: AgentsRequest, request: Request) -> dict:
     admit_run(client_ip(request))
-    run = Run(id=uuid.uuid4().hex[:12] + secrets.token_hex(2))
-    run.dir.mkdir(parents=True, exist_ok=True)
-    with RUNS_LOCK:
-        RUNS[run.id] = run
+    run = create_run()
     launch(run, body.agents)
     return run.snapshot()
 
@@ -426,7 +641,7 @@ def start_run(body: AgentsRequest, request: Request) -> dict:
 def add_agents(run_id: str, body: AgentsRequest) -> dict:
     run = find_run(run_id)
     if run.expired():
-        raise HTTPException(410, "This run has ended. Start a new one.")
+        raise run_ended()
     launch(run, body.agents)
     return run.snapshot()
 
@@ -435,7 +650,7 @@ def add_agents(run_id: str, body: AgentsRequest) -> dict:
 def kill_agent(run_id: str, number: int) -> dict:
     run = find_run(run_id)
     if run.expired():
-        raise HTTPException(410, "This run has ended. Start a new one.")
+        raise run_ended()
     kill(run, number)
     return run.snapshot()
 
