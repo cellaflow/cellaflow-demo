@@ -96,13 +96,20 @@ def run_naive_agent(
 ) -> None:
     """Three steps with nothing durable. A restart begins again at step 1."""
 
+    def check() -> None:
+        if stopped.is_set():
+            raise Stopped()
+
     def pause(seconds: float) -> None:
         end = time.time() + seconds
         while time.time() < end:
-            if stopped.is_set():
-                raise Stopped()
+            check()
             time.sleep(0.05)
+        # A stop that arrives in the last stretch of a pause is seen here, before the step's
+        # next action, which is a write to the shop or the outbox.
+        check()
 
+    check()  # stopped before it began: nothing to report, nothing to write
     report("step", step="price", state="running")
     pause(STEP_SECONDS["price"])
     report("step", step="price", state="done")
@@ -116,11 +123,13 @@ def run_naive_agent(
 
     report("step", step="order", state="running")
     pause(STEP_SECONDS["order"])
+    check()
     placed = place_order_at_shop(orders_path, number)
     report("step", step="order", state="done", confirmation=placed["confirmation"], placed_by=number)
 
     report("step", step="confirm", state="running")
     pause(STEP_SECONDS["confirm"])
+    check()
     send_email(emails_path, number, placed["confirmation"])
     report("step", step="confirm", state="done")
     report("finished", outcome="placed", confirmation=placed["confirmation"], placed_by=number)
